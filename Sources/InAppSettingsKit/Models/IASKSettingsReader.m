@@ -28,6 +28,30 @@ NSString * const IASKSettingChangedNotification = @"IASKAppSettingChangedNotific
 
 @implementation IASKSettingsReader
 
+- (BOOL)_sectionIsEmpty:(NSArray*)section {
+    int headingCorrection = 0;
+
+    // Check if this section has a header
+    IASKSpecifier *headerSpecifier = [section iaskObjectAtIndex:kIASKSectionHeaderIndex];
+    if (headerSpecifier && ([headerSpecifier.type isEqualToString:kIASKPSGroupSpecifier] ||
+                            [headerSpecifier.type isEqualToString:kIASKListGroupSpecifier] ||
+                            [headerSpecifier.type isEqualToString:kIASKPSRadioGroupSpecifier])) {
+        headingCorrection = 1;
+
+        // For ListGroupSpecifier, check the settingsStore for content
+        if ([headerSpecifier.type isEqualToString:kIASKListGroupSpecifier]) {
+            NSInteger numberOfRows = [self.settingsStore arrayForSpecifier:headerSpecifier].count;
+            if (headerSpecifier.addSpecifier) {
+                numberOfRows++;
+            }
+            return numberOfRows == 0;
+        }
+    }
+
+    // For regular sections, check if there are any non-header items
+    return section.count <= (NSUInteger)headingCorrection;
+}
+
 - (nonnull id)initWithFile:(nonnull NSString*)file bundle:(nonnull NSBundle*)bundle delegate:(nullable id<IASKSettingsReaderDelegate>)delegate {
     if ((self = [super init])) {
         _applicationBundle = bundle;
@@ -194,6 +218,17 @@ NSString * const IASKSettingChangedNotification = @"IASKAppSettingChangedNotific
 			}
         }
     }
+
+    // Remove sections that have no visible content after filtering hidden keys
+    NSMutableArray *filteredDataSource = [NSMutableArray array];
+    for (NSArray *section in dataSource) {
+        if (![self _sectionIsEmpty:section]) {
+            [filteredDataSource addObject:section];
+        }
+    }
+
+    dataSource = filteredDataSource;
+
     [self setDataSource:dataSource];
 }
 
