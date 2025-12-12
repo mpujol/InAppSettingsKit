@@ -52,10 +52,16 @@ CGRect IASKCGRectSwap(CGRect rect);
 @property (nonatomic, strong) UIColor *tintColor;
 @property (nonatomic) BOOL reloadDisabled;
 @property (nonatomic, strong) NSArray *selections; /// The selected index for every group (in case it's a radio group).
+@property (nonatomic, strong) NSArray *filteredDataSource; /// Filtered sections when search is active
+@property (nonatomic, copy) NSString *searchText; /// Current search text
 
 - (void)synchronizeSettings;
 - (void)userDefaultsDidChange;
 - (void)reload;
+- (void)updateSearchResultsForSearchText:(NSString *)searchText;
+- (NSArray *)filteredDataSourceForSearchText:(NSString *)searchText;
+- (BOOL)specifier:(IASKSpecifier *)specifier matchesSearchText:(NSString *)searchText;
+- (IASKSpecifier *)specifierForIndexPath:(NSIndexPath *)indexPath;
 @end
 
 @implementation IASKAppSettingsViewController
@@ -67,6 +73,8 @@ CGRect IASKCGRectSwap(CGRect rect);
 @synthesize currentFirstResponder = _currentFirstResponder;
 @synthesize listParentViewController;
 @synthesize colorScheme = _colorScheme;
+@synthesize searchController = _searchController;
+@synthesize showsSearchBar = _showsSearchBar;
 
 #pragma mark accessors
 - (IASKSettingsReader*)settingsReader {
@@ -98,6 +106,33 @@ CGRect IASKCGRectSwap(CGRect rect);
 		_settingsStore = [[IASKSettingsStoreUserDefaults alloc] init];
 	}
 	return _settingsStore;
+}
+
+- (UISearchController *)searchController {
+    if (!_searchController && self.showsSearchBar) {
+        _searchController = [[UISearchController alloc] initWithSearchResultsController:nil];
+        _searchController.searchResultsUpdater = self;
+        _searchController.obscuresBackgroundDuringPresentation = NO;
+        _searchController.searchBar.placeholder = NSLocalizedString(@"Search Settings", @"Search bar placeholder");
+        self.definesPresentationContext = YES;
+    }
+    return _searchController;
+}
+
+- (void)setShowsSearchBar:(BOOL)showsSearchBar {
+    _showsSearchBar = showsSearchBar;
+    if (showsSearchBar && self.isViewLoaded) {
+        if (!_searchController) {
+            _searchController = [[UISearchController alloc] initWithSearchResultsController:nil];
+            _searchController.searchResultsUpdater = self;
+            _searchController.obscuresBackgroundDuringPresentation = NO;
+            _searchController.searchBar.placeholder = NSLocalizedString(@"Search Settings", @"Search bar placeholder");
+            self.definesPresentationContext = YES;
+        }
+        self.tableView.tableHeaderView = _searchController.searchBar;
+    } else if (!showsSearchBar && self.isViewLoaded) {
+        self.tableView.tableHeaderView = nil;
+    }
 }
 
 - (NSString*)file {
@@ -143,6 +178,198 @@ CGRect IASKCGRectSwap(CGRect rect);
 	_selections = sectionSelection;
 }
 
+#pragma mark - Search Filtering
+
+- (BOOL)specifier:(IASKSpecifier *)specifier matchesSearchText:(NSString *)searchText {
+    if (!searchText || searchText.length == 0) {
+        return YES;
+    }
+
+    // Allow delegate to customize matching logic
+    if ([self.delegate respondsToSelector:@selector(settingsViewController:specifierMatchesSearchText:searchText:)]) {
+        return [self.delegate settingsViewController:self specifierMatchesSearchText:specifier searchText:searchText];
+    }
+
+    // Default matching logic: check title, key, and subtitle
+    NSString *lowercaseSearchText = [searchText lowercaseString];
+
+    // Check title
+    if (specifier.title) {
+        NSString *title = [specifier.title lowercaseString];
+        if ([title rangeOfString:lowercaseSearchText].location != NSNotFound) {
+            return YES;
+        }
+    }
+
+    // Check key
+    if (specifier.key) {
+        NSString *key = [specifier.key lowercaseString];
+        if ([key rangeOfString:lowercaseSearchText].location != NSNotFound) {
+            return YES;
+        }
+    }
+
+    // Check subtitle
+    NSString *subtitle = [specifier subtitleForValue:[self.settingsStore objectForSpecifier:specifier] ?: specifier.defaultValue];
+    if (subtitle) {
+        NSString *lowercaseSubtitle = [subtitle lowercaseString];
+        if ([lowercaseSubtitle rangeOfString:lowercaseSearchText].location != NSNotFound) {
+            return YES;
+        }
+    }
+
+    return NO;
+}
+
+- (NSArray *)filteredDataSourceForSearchText:(NSString *)searchText {
+    if (!searchText || searchText.length == 0) {
+        return nil; // nil means no filtering active
+    }
+
+    NSMutableArray *filteredSections = [NSMutableArray array];
+    NSArray *originalDataSource = self.settingsReader.dataSource;
+
+    for (NSInteger sectionIndex = 0; sectionIndex < originalDataSource.count; sectionIndex++) {
+        NSArray *section = originalDataSource[sectionIndex];
+        NSMutableArray *filteredSpecifiers = [NSMutableArray array];
+        IASKSpecifier *headerSpecifier = nil;
+
+        // Check if first item is a header specifier
+        if (section.count > 0) {
+            id firstItem = section[0];
+            if ([firstItem isKindOfClass:[IASKSpecifier class]]) {
+                IASKSpecifier *firstSpecifier = (IASKSpecifier *)firstItem;
+                if ([@[kIASKPSGroupSpecifier, kIASKPSRadioGroupSpecifier, kIASKListGroupSpecifier] containsObject:firstSpecifier.type]) {
+                    headerSpecifier = firstSpecifier;
+                }
+            }
+        }
+
+        // Handle ListGroupSpecifier specially - items come from settings store
+        if ([headerSpecifier.type isEqualToString:kIASKListGroupSpecifier]) {
+            // Check if header matches
+            BOOL headerMatches = [self specifier:headerSpecifier matchesSearchText:searchText];
+
+            // Get items from settings store and check if any match
+            NSArray *items = [self.settingsStore arrayForSpecifier:headerSpecifier];
+            BOOL anyItemMatches = NO;
+
+            for (NSInteger itemIndex = 0; itemIndex < items.count; itemIndex++) {
+                IASKSpecifier *itemSpecifier = [headerSpecifier itemSpecifierForIndex:itemIndex];
+                if ([self specifier:itemSpecifier matchesSearchText:searchText]) {
+                    anyItemMatches = YES;
+                    break;
+                }
+            }
+
+            // Check add specifier
+            BOOL addSpecifierMatches = NO;
+            if (headerSpecifier.addSpecifier) {
+                addSpecifierMatches = [self specifier:headerSpecifier.addSpecifier matchesSearchText:searchText];
+            }
+
+            // Include section if header, any item, or add specifier matches
+            // Note: All items in the ListGroup will be shown, not just matching ones
+            // This is a limitation due to how ListGroup items are dynamically generated
+            if (headerMatches || anyItemMatches || addSpecifierMatches) {
+                NSMutableArray *filteredSection = [NSMutableArray array];
+                [filteredSection addObject:headerSpecifier];
+                [filteredSections addObject:filteredSection];
+            }
+            continue;
+        }
+
+        // Filter specifiers in this section (for non-ListGroup sections)
+        BOOL sectionHasMatches = NO;
+        for (id item in section) {
+            if ([item isKindOfClass:[IASKSpecifier class]]) {
+                IASKSpecifier *specifier = (IASKSpecifier *)item;
+
+                // Always include header specifiers if any item in section matches
+                if (specifier == headerSpecifier) {
+                    continue; // Will add header later if section has matches
+                }
+
+                // Check if specifier matches search text
+                if ([self specifier:specifier matchesSearchText:searchText]) {
+                    sectionHasMatches = YES;
+                    [filteredSpecifiers addObject:specifier];
+                }
+            }
+        }
+
+        // If section has matches, add header (if exists) and filtered specifiers
+        if (sectionHasMatches && filteredSpecifiers.count > 0) {
+            NSMutableArray *filteredSection = [NSMutableArray array];
+            if (headerSpecifier) {
+                [filteredSection addObject:headerSpecifier];
+            }
+            [filteredSection addObjectsFromArray:filteredSpecifiers];
+            [filteredSections addObject:filteredSection];
+        }
+    }
+
+    return filteredSections.count > 0 ? filteredSections : nil;
+}
+
+- (void)updateSearchResultsForSearchText:(NSString *)searchText {
+    if (!searchText || searchText.length == 0) {
+        _filteredDataSource = nil;
+        _searchText = nil;
+    } else {
+        _filteredDataSource = [self filteredDataSourceForSearchText:searchText];
+        _searchText = [searchText copy];
+    }
+    [self.tableView reloadData];
+}
+
+- (IASKSpecifier *)specifierForIndexPath:(NSIndexPath *)indexPath {
+    if (_filteredDataSource != nil) {
+        // Search is active, use filtered data
+        NSArray *section = _filteredDataSource[indexPath.section];
+        int headingCorrection = 0;
+        IASKSpecifier *headerSpecifier = nil;
+
+        // Check if first item is a header specifier
+        if (section.count > 0) {
+            id firstItem = section[0];
+            if ([firstItem isKindOfClass:[IASKSpecifier class]]) {
+                IASKSpecifier *firstSpecifier = (IASKSpecifier *)firstItem;
+                if ([@[kIASKPSGroupSpecifier, kIASKPSRadioGroupSpecifier, kIASKListGroupSpecifier] containsObject:firstSpecifier.type]) {
+                    headingCorrection = 1;
+                    headerSpecifier = firstSpecifier;
+                }
+            }
+        }
+
+        // Handle ListGroupSpecifier specially - items come from settings store
+        if ([headerSpecifier.type isEqualToString:kIASKListGroupSpecifier]) {
+            NSArray *items = [self.settingsStore arrayForSpecifier:headerSpecifier];
+            if (indexPath.row < items.count) {
+                IASKSpecifier *specifier = [headerSpecifier itemSpecifierForIndex:indexPath.row];
+                specifier.settingsReader = self.settingsReader;
+                return specifier;
+            } else if (headerSpecifier.addSpecifier != nil) {
+                IASKSpecifier *specifier = headerSpecifier.addSpecifier;
+                specifier.settingsReader = self.settingsReader;
+                return specifier;
+            }
+            return nil;
+        }
+
+        NSInteger rowIndex = indexPath.row + headingCorrection;
+        if (rowIndex < section.count) {
+            IASKSpecifier *specifier = section[rowIndex];
+            specifier.settingsReader = self.settingsReader;
+            return specifier;
+        }
+        return nil;
+    } else {
+        // No search active, use original data source
+        return [self.settingsReader specifierForIndexPath:indexPath];
+    }
+}
+
 #pragma mark standard view controller methods
 - (id)init {
     return [self initWithStyle:UITableViewStyleGrouped];
@@ -180,30 +407,39 @@ CGRect IASKCGRectSwap(CGRect rect);
 }
 
 - (void)configure {
-	_reloadDisabled = NO;
-	_showDoneButton = YES;
-	_showCreditsFooter = YES; // display credits for InAppSettingsKit creators
+    _reloadDisabled = NO;
+    _showDoneButton = YES;
+    _showCreditsFooter = YES; // display credits for InAppSettingsKit creators
+    _showsSearchBar = YES;
     self.clearsSelectionOnViewWillAppear = false;
-	self.rowHeights = [NSMutableDictionary dictionary];
+    self.rowHeights = [NSMutableDictionary dictionary];
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-	self.tableView.cellLayoutMarginsFollowReadableWidth = self.cellLayoutMarginsFollowReadableWidth;
-	UITapGestureRecognizer *tapGesture = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(singleTapToEndEdit:)];
+    self.tableView.cellLayoutMarginsFollowReadableWidth = self.cellLayoutMarginsFollowReadableWidth;
+    UITapGestureRecognizer *tapGesture = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(singleTapToEndEdit:)];
     tapGesture.cancelsTouchesInView = NO;
     [self.tableView addGestureRecognizer:tapGesture];
 
-	if (_showDoneButton) {
-		UIBarButtonItem *buttonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
-																					target:self
-																					action:@selector(dismiss:)];
-		self.navigationItem.rightBarButtonItem = buttonItem;
-	}
-	
-	if (!self.title) {
-		self.title = NSLocalizedString(@"Settings", @"");
-	}
+    if (_showDoneButton) {
+        UIBarButtonItem *buttonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                                                    target:self
+                                                                                    action:@selector(dismiss:)];
+        self.navigationItem.rightBarButtonItem = buttonItem;
+    }
+
+    if (!self.title) {
+        self.title = NSLocalizedString(@"Settings", @"");
+    }
+
+    // Initialize search controller
+    _filteredDataSource = nil;
+    _searchText = nil;
+
+    if (self.showsSearchBar) {
+        [self setShowsSearchBar:YES]; // This will initialize and configure the search controller
+    }
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -480,15 +716,46 @@ CGRect IASKCGRectSwap(CGRect rect);
 #pragma mark UITableView Functions
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    if (_filteredDataSource != nil) {
+        return _filteredDataSource.count;
+    }
 	return [self.settingsReader numberOfSections];
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-	return [self.settingsReader numberOfRowsInSection:section];
+    if (_filteredDataSource != nil) {
+        NSArray *filteredSection = _filteredDataSource[section];
+        int headingCorrection = 0;
+        IASKSpecifier *headerSpecifier = nil;
+
+        // Check if first item is a header specifier
+        if (filteredSection.count > 0) {
+            id firstItem = filteredSection[0];
+            if ([firstItem isKindOfClass:[IASKSpecifier class]]) {
+                IASKSpecifier *firstSpecifier = (IASKSpecifier *)firstItem;
+                if ([@[kIASKPSGroupSpecifier, kIASKPSRadioGroupSpecifier, kIASKListGroupSpecifier] containsObject:firstSpecifier.type]) {
+                    headingCorrection = 1;
+                    headerSpecifier = firstSpecifier;
+                }
+            }
+        }
+
+        // Handle ListGroupSpecifier specially - items come from settings store
+        if ([headerSpecifier.type isEqualToString:kIASKListGroupSpecifier]) {
+            NSInteger numberOfRows = [self.settingsStore arrayForSpecifier:headerSpecifier].count;
+            if (headerSpecifier.addSpecifier) {
+                numberOfRows++;
+            }
+            return numberOfRows;
+        }
+
+        return filteredSection.count - headingCorrection;
+    }
+    return [self.settingsReader numberOfRowsInSection:section];
 }
 
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
-	IASKSpecifier *specifier  = [self.settingsReader specifierForIndexPath:indexPath];
+    IASKSpecifier *specifier  = [self specifierForIndexPath:indexPath];
 	if ([specifier.type isEqualToString:kIASKTextViewSpecifier]) {
 		CGFloat height = (CGFloat)[self.rowHeights[(id)specifier.key] doubleValue];
 		return height > 0 ? height : UITableViewAutomaticDimension;
@@ -501,39 +768,91 @@ CGRect IASKCGRectSwap(CGRect rect);
 }
 
 - (NSString *)tableView:(UITableView*)tableView titleForHeaderInSection:(NSInteger)section {
-	IASKSpecifier *specifier = [self.settingsReader headerSpecifierForSection:section];
-	NSString *headerText = nil;
-	if (specifier && [self.delegate respondsToSelector:@selector(settingsViewController:titleForHeaderInSection:specifier:)]) {
-		headerText = [self.delegate settingsViewController:self titleForHeaderInSection:section specifier:specifier];
-	}
-	
+    IASKSpecifier *specifier = nil;
+    if (_filteredDataSource != nil) {
+        NSArray *filteredSection = _filteredDataSource[section];
+        if (filteredSection.count > 0) {
+            id firstItem = filteredSection[0];
+            if ([firstItem isKindOfClass:[IASKSpecifier class]]) {
+                IASKSpecifier *firstSpecifier = (IASKSpecifier *)firstItem;
+                if ([@[kIASKPSGroupSpecifier, kIASKPSRadioGroupSpecifier, kIASKListGroupSpecifier] containsObject:firstSpecifier.type]) {
+                    specifier = firstSpecifier;
+                }
+            }
+        }
+    } else {
+        specifier = [self.settingsReader headerSpecifierForSection:section];
+    }
+
+    NSString *headerText = nil;
+    if (specifier && [self.delegate respondsToSelector:@selector(settingsViewController:titleForHeaderInSection:specifier:)]) {
+        headerText = [self.delegate settingsViewController:self titleForHeaderInSection:section specifier:specifier];
+    }
+
     if (headerText.length == 0) {
-        headerText = [self.settingsReader titleForSection:section];
+        if (_filteredDataSource != nil && specifier) {
+            headerText = [self.settingsReader titleForId:specifier.title];
+        } else {
+            headerText = [self.settingsReader titleForSection:section];
+        }
     }
     return (headerText.length != 0) ? headerText : nil;
 }
 
 - (UIView *)tableView:(UITableView*)tableView viewForHeaderInSection:(NSInteger)section {
-	IASKSpecifier *specifier = [self.settingsReader headerSpecifierForSection:section];
-	if (specifier && [self.delegate respondsToSelector:@selector(settingsViewController:viewForHeaderInSection:specifier:)]) {
-		return [self.delegate settingsViewController:self viewForHeaderInSection:section specifier:specifier];
-	} else {
-		return nil;
-	}
+    IASKSpecifier *specifier = nil;
+    if (_filteredDataSource != nil) {
+        NSArray *filteredSection = _filteredDataSource[section];
+        if (filteredSection.count > 0) {
+            id firstItem = filteredSection[0];
+            if ([firstItem isKindOfClass:[IASKSpecifier class]]) {
+                IASKSpecifier *firstSpecifier = (IASKSpecifier *)firstItem;
+                if ([@[kIASKPSGroupSpecifier, kIASKPSRadioGroupSpecifier, kIASKListGroupSpecifier] containsObject:firstSpecifier.type]) {
+                    specifier = firstSpecifier;
+                }
+            }
+        }
+    } else {
+        specifier = [self.settingsReader headerSpecifierForSection:section];
+    }
+    if (specifier && [self.delegate respondsToSelector:@selector(settingsViewController:viewForHeaderInSection:specifier:)]) {
+        return [self.delegate settingsViewController:self viewForHeaderInSection:section specifier:specifier];
+    } else {
+        return nil;
+    }
 }
 
 - (CGFloat)tableView:(UITableView*)tableView heightForHeaderInSection:(NSInteger)section {
-	IASKSpecifier *specifier = [self.settingsReader headerSpecifierForSection:section];
-	if (specifier && [self tableView:tableView viewForHeaderInSection:section] && [self.delegate respondsToSelector:@selector(settingsViewController:heightForHeaderInSection:specifier:)]) {
-		CGFloat result = [self.delegate settingsViewController:self heightForHeaderInSection:section specifier:specifier];
-		if (result > 0) {
-			return result;
-		}
-	}
-	return section > 0 || [self tableView:tableView titleForHeaderInSection:section].length ? UITableViewAutomaticDimension : 34;
+    IASKSpecifier *specifier = nil;
+    if (_filteredDataSource != nil) {
+        NSArray *filteredSection = _filteredDataSource[section];
+        if (filteredSection.count > 0) {
+            id firstItem = filteredSection[0];
+            if ([firstItem isKindOfClass:[IASKSpecifier class]]) {
+                IASKSpecifier *firstSpecifier = (IASKSpecifier *)firstItem;
+                if ([@[kIASKPSGroupSpecifier, kIASKPSRadioGroupSpecifier, kIASKListGroupSpecifier] containsObject:firstSpecifier.type]) {
+                    specifier = firstSpecifier;
+                }
+            }
+        }
+    } else {
+        specifier = [self.settingsReader headerSpecifierForSection:section];
+    }
+    if (specifier && [self tableView:tableView viewForHeaderInSection:section] && [self.delegate respondsToSelector:@selector(settingsViewController:heightForHeaderInSection:specifier:)]) {
+        CGFloat result = [self.delegate settingsViewController:self heightForHeaderInSection:section specifier:specifier];
+        if (result > 0) {
+            return result;
+        }
+    }
+    return section > 0 || [self tableView:tableView titleForHeaderInSection:section].length ? UITableViewAutomaticDimension : 34;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    // Hide footer text during search
+    if (_filteredDataSource != nil) {
+        return nil;
+    }
+
 	IASKSpecifier *specifier = [self.settingsReader headerSpecifierForSection:section];
 	NSString *footerText = nil;
 	if ([self.delegate respondsToSelector:@selector(settingsViewController:titleForFooterInSection:specifier:)]) {
@@ -558,6 +877,11 @@ CGRect IASKCGRectSwap(CGRect rect);
 }
 
 - (UIView *)tableView:(UITableView*)tableView viewForFooterInSection:(NSInteger)section {
+    // Hide footer view during search
+    if (_filteredDataSource != nil) {
+        return nil;
+    }
+
 	IASKSpecifier *specifier = [self.settingsReader headerSpecifierForSection:section];
     if (specifier && [self.delegate respondsToSelector:@selector(settingsViewController:viewForFooterInSection:specifier:)]) {
         return [self.delegate settingsViewController:self viewForFooterInSection:section specifier:specifier];
@@ -567,6 +891,11 @@ CGRect IASKCGRectSwap(CGRect rect);
 }
 
 - (CGFloat)tableView:(UITableView*)tableView heightForFooterInSection:(NSInteger)section {
+    // Hide footer during search
+    if (_filteredDataSource != nil) {
+        return 0;
+    }
+
 	IASKSpecifier *specifier = [self.settingsReader headerSpecifierForSection:section];
 	if (specifier && [self tableView:tableView viewForFooterInSection:section] && [self.delegate respondsToSelector:@selector(settingsViewController:heightForFooterInSection:specifier:)]) {
         CGFloat result = [self.delegate settingsViewController:self heightForFooterInSection:section specifier:specifier];
@@ -622,7 +951,7 @@ CGRect IASKCGRectSwap(CGRect rect);
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-	IASKSpecifier *specifier = [self.settingsReader specifierForIndexPath:indexPath];
+    IASKSpecifier *specifier = [self specifierForIndexPath:indexPath];
 	if ([specifier.type isEqualToString:kIASKCustomViewSpecifier] && [self.delegate respondsToSelector:@selector(settingsViewController:cellForSpecifier:)]) {
 		UITableViewCell* cell = [self.delegate settingsViewController:self cellForSpecifier:specifier];
 		assert(nil != cell && "delegate must return a UITableViewCell for custom cell types");
@@ -837,7 +1166,7 @@ CGRect IASKCGRectSwap(CGRect rect);
 }
 
 - (NSIndexPath *)tableView:(UITableView *)tableView willSelectRowAtIndexPath:(NSIndexPath *)indexPath {
-	IASKSpecifier *specifier  = [self.settingsReader specifierForIndexPath:indexPath];
+    IASKSpecifier *specifier  = [self specifierForIndexPath:indexPath];
 	if ([specifier.type isEqualToString:kIASKPSSliderSpecifier] || ([specifier.type isEqualToString:kIASKPSToggleSwitchSpecifier] && specifier.toggleStyle == IASKToggleStyleSwitch) || specifier.embeddedDatePicker) {
 		return nil;
 	} else {
@@ -846,8 +1175,8 @@ CGRect IASKCGRectSwap(CGRect rect);
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath NS_EXTENSION_UNAVAILABLE("Uses APIs (i.e UIApplication.sharedApplication) not available for use in App Extensions.") {
-    IASKSpecifier *specifier  = [self.settingsReader specifierForIndexPath:indexPath];
-    
+    IASKSpecifier *specifier  = [self specifierForIndexPath:indexPath];
+
     //switches and sliders can't be selected (should be captured by tableView:willSelectRowAtIndexPath: delegate method)
 	assert(![specifier.type isEqualToString:kIASKPSSliderSpecifier]);
     
@@ -1068,12 +1397,12 @@ CGRect IASKCGRectSwap(CGRect rect);
 }
 
 - (BOOL)tableView:(UITableView *)tableView canEditRowAtIndexPath:(NSIndexPath *)indexPath {
-    IASKSpecifier *specifier  = [self.settingsReader specifierForIndexPath:indexPath];
+    IASKSpecifier *specifier  = [self specifierForIndexPath:indexPath];
 	return specifier.parentSpecifier.deletable && specifier.isItemSpecifier;
 }
 
 - (void)tableView:(UITableView *)tableView commitEditingStyle:(UITableViewCellEditingStyle)editingStyle forRowAtIndexPath:(NSIndexPath *)indexPath {
-    IASKSpecifier *specifier  = [self.settingsReader specifierForIndexPath:indexPath];
+    IASKSpecifier *specifier  = [self specifierForIndexPath:indexPath];
 	[self.settingsStore removeObjectWithSpecifier:specifier];
 	[tableView deleteRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
 
@@ -1380,6 +1709,11 @@ static NSMutableDictionary *oldUserDefaults = nil;
 	if (self.childPaneHandler) {
 		self.childPaneHandler(NO);
 	}
+
+    // Update filtered data if search is active
+    if (_filteredDataSource != nil && _searchText) {
+        [self updateSearchResultsForSearchText:_searchText];
+    }
 }
 
 - (void)reload {
@@ -1387,6 +1721,12 @@ static NSMutableDictionary *oldUserDefaults = nil;
 	[self.tableView performSelector:@selector(reloadData) withObject:nil afterDelay:0.5];
 }
 
+#pragma mark - UISearchResultsUpdating
+
+- (void)updateSearchResultsForSearchController:(UISearchController *)searchController {
+    NSString *searchText = searchController.searchBar.text;
+    [self updateSearchResultsForSearchText:searchText];
+}
 
 #pragma mark CGRect Utility function
 CGRect IASKCGRectSwap(CGRect rect) {

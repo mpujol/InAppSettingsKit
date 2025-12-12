@@ -226,10 +226,21 @@ typedef NS_ENUM(NSUInteger, IASKValidationResult) {
 - (void)settingsViewController:(IASKAppSettingsViewController*)settingsViewController
 					   setDate:(NSDate*)date
 				  forSpecifier:(IASKSpecifier*)specifier;
+
+#pragma mark - Search
+/** Allows the delegate to customize search matching logic
+ @param settingsViewController the settingsViewController
+ @param specifier the specifier to check
+ @param searchText the search text
+ @return YES if the specifier matches the search text, NO otherwise. If not implemented, default matching logic is used (checks title, key, and subtitle).
+ */
+- (BOOL)settingsViewController:(IASKAppSettingsViewController*)settingsViewController
+      specifierMatchesSearchText:(IASKSpecifier*)specifier
+                      searchText:(NSString*)searchText;
 @end
 
 
-@interface IASKAppSettingsViewController : UITableViewController <IASKViewController, UITextFieldDelegate, MFMailComposeViewControllerDelegate>
+@interface IASKAppSettingsViewController : UITableViewController <IASKViewController, UITextFieldDelegate, MFMailComposeViewControllerDelegate, UISearchResultsUpdating>
 
 /// the delegate to customize IASK’s behavior. Propagated to child view controllers.
 @property (nonatomic, weak) IBOutlet id<IASKSettingsDelegate> delegate;
@@ -273,6 +284,12 @@ typedef NS_ENUM(NSUInteger, IASKValidationResult) {
 
 /// a set of element `Key`s that are hidden. Propagated to child view controllers.
 @property (nonatomic, strong) NSSet *hiddenKeys;
+
+/// The search controller used for filtering settings. Can be customized after initialization.
+@property (nonatomic, strong) UISearchController *searchController;
+
+/// Whether the search bar is shown. Defaults to NO.
+@property (nonatomic, assign) BOOL showsSearchBar;
 
 /** hide a set of element `Key`s
  @param hiddenKeys a set of element `Key`s that are hidden
